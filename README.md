@@ -85,7 +85,8 @@ Bulk mode automatically skips `*.sd_patched.bin` outputs and non-app images (`bo
 * **`BUGGY`** — Found `0x40100000` inside `ff_sd_initialize()` (`--check` exits with code **`1`**).
 * **`PATCHED`** — Patched `0x40100000` → `0x40000000`, recomputed XOR checksum + SHA-256, and verified integrity.
 * **`CLEAN`** — Already uses `0x40000000`.
-* **`NO_SD_LIB`** — Binary does not appear to link Arduino-ESP32's `sd_diskio.cpp` (e.g., pure ESP-IDF, `SdFat`, `SD_MMC`, or no SD support).
+* **`IDF_SDSPI`** — Uses native ESP-IDF `sdspi_host` / `sdmmc` (not affected by the Arduino `sd_diskio.cpp` bug).
+* **`NO_SD_LIB`** — Binary does not appear to link Arduino-ESP32's `sd_diskio.cpp`.
 * **`NOT_APP`** — Not an ESP32 application image (e.g., `bootloader.bin`, `partitions.bin`).
 * **`WARN_SKIPPED`** — Found a matching literal, but refused to patch because more than one `L32R` instruction references that slot.
 * **`UNKNOWN`** — Found `"APP_OP_COND failed"` string, but could not confidently match an Xtensa `L32R` literal.
@@ -97,10 +98,11 @@ Exit codes: `0` = clean / patched / no bug found, `1` = `--check` detected a bug
 ## How It Works Safely (No Blind Find-and-Replace)
 
 1. **Image & Segment Parsing:** Reads the ESP32 image header (`0xE9`), verifies existing XOR checksum and optional 32-byte SHA-256 digest, and walks only `IROM` code segments (`0x42000000+` on ESP32-S3, `0x400D0000+` on ESP32/S2).
-2. **Xtensa `L32R` Decoding:** For every 4-byte aligned `0x40100000` literal in `IROM`, scans forward up to 256 KB for `L32R` instructions whose exact PC-relative target (`((pc + 3) & ~3) + ((imm16 - 0x10000) << 2)`) resolves to that literal.
-3. **Instruction Context Scoring:** Checks the instructions surrounding the `L32R` for `ff_sd_initialize()`'s exact fingerprint (`l32r -> a12`, `movi/movi.n` loading `CMD41`, `call8` to `sdTransaction`, preceding `CMD58` `READ_OCR`, `bbci bit 20` OCR check, and `1000/3000 ms` timeout constant).
-4. **Shared-Literal Guard:** Refuses to patch if `ref_count > 1`, ensuring no unrelated code can ever be affected.
-5. **Integrity Recomputation:** Recomputes the ESP32 XOR checksum (`0xEF ^ XOR(segment bytes)`) and trailing SHA-256 digest (when `hash_appended == 1`), then re-parses the patched image to verify both pass. You can double-check any patched file with `esptool.py --chip esp32s3 image_info <file.bin>`.
+2. **Dual Xtensa Pattern Detection:**
+   * **GCC 8 / Arduino-ESP32 2.x (`L32R` literal pool):** Finds 4-byte aligned `0x40100000` literals and scans forward up to 256 KB for `L32R` instructions whose exact PC-relative target (`((pc + 3) & ~3) + ((imm16 - 0x10000) << 2)`) resolves to that literal. Patches the 4-byte literal to `0x40000000` (only when `ref_count == 1`).
+   * **GCC 12+ / Arduino-ESP32 3.x (inline constant synthesis):** Detects `movi a<t>, 0x401` (`(t<<4)|2, 0xA4, 0x01`) followed by `slli a<r>, a<t>, 20` (`0xC0, (r<<4)|t, 0x01`) and flips the single immediate byte `0x01` → `0x00` (`movi a<t>, 0x400`, producing `0x40000000` after the shift).
+3. **Instruction Context Scoring:** Checks the surrounding instructions for `ff_sd_initialize()`'s exact fingerprint (`movi/movi.n` loading `CMD41`, `call8` to `sdTransaction`, preceding `CMD58` `READ_OCR`, `bbci bit 20` OCR check, and `1000/3000 ms` timeout constant).
+4. **Integrity Recomputation:** Recomputes the ESP32 XOR checksum (`0xEF ^ XOR(segment bytes)`) and trailing SHA-256 digest (when `hash_appended == 1`), then re-parses the patched image to verify both pass. You can double-check any patched file with `esptool.py --chip esp32s3 image_info <file.bin>`.
 
 ---
 
